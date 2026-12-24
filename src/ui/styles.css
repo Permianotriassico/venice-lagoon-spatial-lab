@@ -93,6 +93,7 @@ h3 { margin: 14px 0 5px; padding-top: 9px; border-top: 1.5px solid var(--ink); f
 .pair { display: flex; gap: 6px; margin-top: 7px; }
 .pair .btn { flex: 1; padding-inline: 6px; }
 .hint { margin-top: 9px; font-size: 12px; color: #d5dcef; }
+.inspector .hint { color: #5d5a52; }
 .snaps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .snap { display: grid; background: var(--cobalt-deep); }
 .snap button { background: none; border: 0; }

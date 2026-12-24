@@ -66,11 +66,15 @@ function Position({ lab, id }: { lab: Lab; id: number }) {
 }
 
 function ListenerInspector({ lab }: { lab: Lab }) {
+  const headShadow = useLab(lab, (s) => s.headShadow);
   return (
     <section className="inspector" style={{ '--c': '#17181c' } as React.CSSProperties}>
       <h2>听者</h2>
       <Position lab={lab} id={0} />
       <button className="btn wide" onClick={() => lab.place(0, { yaw: 0 })}>面向黑板</button>
+      <h3>人耳</h3>
+      <Field label="背面遮挡" unit="%" min={0} max={100} step={5} digits={0} value={headShadow * 100} onChange={(v) => lab.setHeadShadow(v / 100)} />
+      <p className="hint">背后的声音更轻、更闷；0% 为关闭。</p>
     </section>
   );
 }

@@ -31,6 +31,8 @@ export class LateReverb {
     conv.normalize = false;
     conv.buffer = buffer;
     const gain = ctx.createGain();
+    // 先归零再接入：默认值 1 可能在淡入排上之前漏出一小块
+    if (this.current) gain.gain.value = 0;
     this.input.connect(conv).connect(gain).connect(this.output);
 
     const old = this.current;

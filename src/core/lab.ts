@@ -4,6 +4,7 @@ import type { FileSource } from '../audio/SpatialAudioEngine';
 import { buildScore } from '../music/score';
 import type { Score } from '../music/score';
 import { AssetPool } from '../synth/assetPool';
+import { DEFAULT_HEAD_SHADOW } from './acoustics';
 import { DEFAULT_ROOM, buildPreset, cloneLayout, sanitizeLayout } from './layouts';
 import type { LayoutPresetId } from './layouts';
 import { SPEAKER_COUNT } from './types';
@@ -27,6 +28,8 @@ export interface LabState {
   view: 'plan' | 'iso';
   monitor: MonitorMode;
   crossfeed: number;
+  /** 听者背面遮挡强度 0..1；属于听者本人，切换布局与快照时不变 */
+  headShadow: number;
   masterDb: number;
   playing: boolean;
   /** 已按播放但素材仍在合成 */
@@ -69,6 +72,7 @@ export class Lab {
       view: 'plan',
       monitor: 'headphones',
       crossfeed: 0.5,
+      headShadow: DEFAULT_HEAD_SHADOW,
       masterDb: 0,
       playing: false,
       waiting: false,
@@ -218,6 +222,11 @@ export class Lab {
   setMonitor(monitor: MonitorMode, crossfeed = this.state.crossfeed) {
     this.set({ monitor, crossfeed });
     this.engine.setMonitor(monitor, crossfeed);
+  }
+
+  setHeadShadow(headShadow: number) {
+    this.set({ headShadow });
+    this.engine.setHeadShadow(headShadow);
   }
 
   setMaster(db: number) {

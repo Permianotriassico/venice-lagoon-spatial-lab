@@ -267,6 +267,30 @@ export function directivityQ(c: Cone): number {
 /** 混响场送量：与朝向无关、与指向性宽窄有关，所以转开音箱会改变直达/混响比 */
 export const lateSendGain = (c: Cone) => Math.sqrt(1 / directivityQ(c));
 
+/** 背面遮挡开满时，正后方的整体衰减与 1.8 kHz 以上的额外衰减 (dB) */
+export const HEAD_SHADOW_DB = -9;
+export const HEAD_SHADOW_SHELF_DB = -18;
+/** 默认强度：正后方约 −6 dB，高频再降约 13 dB */
+export const DEFAULT_HEAD_SHADOW = 0.7;
+
+/**
+ * 耳廓与头部对后方来声的遮挡程度，0（正面 60° 内）到 1（正后方）。
+ * HRTF 自带前后差异，但通用数据的差别较小，这里在其上加强；正面不变，因此默认混音的前方声源不受影响。
+ * @param from 声音到达听者的方向：直达声为音箱位置，反射声为镜像位置
+ */
+export function rearShade(from: Vec3, l: ListenerConfig): number {
+  const angle = offAxisAngle(l, directionFromYaw(l.yaw), from);
+  const t = clamp((angle - 60) / 120, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * 背后音箱激发的混响：整体衰减与直达声相同，高频衰减减半。
+ * 真实混响来自四面八方，与朝向无关；但教室里混响比直达声响，不一起处理的话，
+ * 2.5 m 处转身只差约 1 dB，听不出来。与 distanceContrast 同样是为听感而做的增强。
+ */
+export const lateHeadShelfDb = (shade: number) => 0.5 * HEAD_SHADOW_SHELF_DB * shade;
+
 export interface PathParams {
   distance: number;
   delay: number;
@@ -275,18 +299,27 @@ export interface PathParams {
   gain: number;
   shelfDb: number;
   cutoff: number;
+  /** 听者背面遮挡：强度 × 方向系数，0..1 */
+  shade: number;
+  /** 背面遮挡的全频增益，已计入 gain */
+  headGain: number;
 }
 
-export function directPath(s: SpeakerConfig, l: ListenerConfig): PathParams {
+/** @param headShadow 背面遮挡强度 0..1 */
+export function directPath(s: SpeakerConfig, l: ListenerConfig, headShadow = 0): PathParams {
   const d = distance(s, l);
   const angle = offAxisAngle(s, directionFromYaw(s.yaw), l);
+  const shade = headShadow * rearShade(s, l);
+  const headGain = dbToGain(HEAD_SHADOW_DB * shade);
   return {
     distance: d,
     delay: d / SPEED_OF_SOUND,
     angle,
-    gain: distanceGain(d) * coneGain(angle, s),
-    shelfDb: offAxisShelfDb(angle, s),
+    gain: distanceGain(d) * coneGain(angle, s) * headGain,
+    shelfDb: offAxisShelfDb(angle, s) + HEAD_SHADOW_SHELF_DB * shade,
     cutoff: airCutoff(d),
+    shade,
+    headGain,
   };
 }
 
@@ -295,17 +328,22 @@ export function reflectionPath(
   s: SpeakerConfig,
   l: ListenerConfig,
   ac: RoomAcoustics,
+  headShadow = 0,
 ): PathParams {
   const d = distance(img.pos, l);
   const angle = offAxisAngle(img.pos, img.dir, l);
-  const shelfDb = offAxisShelfDb(angle, s);
+  const shade = headShadow * rearShade(img.pos, l);
+  const headGain = dbToGain(HEAD_SHADOW_DB * shade);
+  const shelfDb = offAxisShelfDb(angle, s) + HEAD_SHADOW_SHELF_DB * shade;
   const order = img.path.length;
   return {
     distance: d,
     delay: d / SPEED_OF_SOUND,
     angle,
-    gain: distanceGain(d) * coneGain(angle, s) * ac.reflectionGain ** order,
+    gain: distanceGain(d) * coneGain(angle, s) * ac.reflectionGain ** order * headGain,
     shelfDb,
     cutoff: reflectionCutoff(d, shelfDb, ac.wallCutoff, order),
+    shade,
+    headGain,
   };
 }

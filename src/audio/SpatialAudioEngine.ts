@@ -1,11 +1,12 @@
-import { dbToGain, distance, roomAcoustics, yawDelta } from '../core/acoustics';
+import { DEFAULT_HEAD_SHADOW, dbToGain, distance, roomAcoustics, yawDelta } from '../core/acoustics';
 import type { RoomAcoustics } from '../core/acoustics';
 import { cloneLayout } from '../core/layouts';
 import { SPEAKER_COUNT } from '../core/types';
 import type { Layout, ListenerConfig, MonitorMode, Vec3 } from '../core/types';
 import type { Score } from '../music/score';
 import type { AssetPool } from '../synth/assetPool';
-import { SpatialScene, hrtfLatency, writeListener } from './SpatialScene';
+import { fadeEdges } from '../synth/dsp';
+import { SpatialScene, hrtfLatency, prepareListener, writeListener } from './SpatialScene';
 import { irRequest } from './ir';
 import { LateReverb, MonitorStage, createLimiter, crossfade } from './outputStage';
 import type { MeterFrame } from './outputStage';
@@ -17,10 +18,13 @@ export const SAMPLE_RATE = 44100;
 /** 调度提前量：足以覆盖 UI 长任务与后台标签页的定时器节流 */
 const LOOKAHEAD = 1.4;
 const TICK_MS = 80;
+/** 输出缓冲。'interactive' 与 'balanced' 在 Windows 上都只有 10 ms，其他程序抢占时容易断音 */
+const BUFFER_SECONDS = 0.02;
 /** 新场景在静音状态下预热，让延迟线与 HRTF 卷积填满，再做交叉淡化 */
 const PREROLL = 0.13;
 export const SNAPSHOT_FADE = 0.03;
 const FILE_TRIM = 0.5;
+const FILE_EDGE = 0.003;
 const STOP_FADE = 0.02;
 /** 主音量 0 dB 时的固定余量，使默认混音基本不触发限制器 */
 const HEADROOM_DB = -4;
@@ -107,6 +111,7 @@ export class SpatialAudioEngine {
   private monitorMode: MonitorMode = 'headphones';
   private crossfeed = 0.5;
   private masterDb = 0;
+  private headShadow = DEFAULT_HEAD_SHADOW;
   private scratch = new Float32Array(1024);
 
   readonly meter = { outL: 0, outR: 0, inL: 0, inR: 0, minGain: 1, clippedAt: -Infinity };
@@ -263,7 +268,7 @@ export class SpatialAudioEngine {
       if (only !== undefined && i !== only) return;
       for (const v of track.voices) {
         if (v.stopping) continue;
-        if (v.start > t + STOP_FADE) {
+        if (v.start > t + STOP_FADE + BUFFER_SECONDS) {
           // 还远未起音：直接撤销
           v.src.onended = null;
           v.src.stop();
@@ -338,6 +343,8 @@ export class SpatialAudioEngine {
   private adopt(layout: Layout) {
     this.layout = layout;
     this.acoustics = roomAcoustics(layout.room);
+    // 只在这里交给场景：交叉淡化途中改强度会排队，不会在淡化末尾造成阶跃
+    for (const s of this.graph!.scenes) s.headShadow = this.headShadow;
     this.requestIr();
   }
 
@@ -360,7 +367,12 @@ export class SpatialAudioEngine {
       this.connectScene(this.active, false);
       this.active = next;
       // listener 与新场景坐标在同一时刻跳到真实位姿：相对几何不变，听感无变化
-      const t = ctx.currentTime + 0.02;
+      // 必须落在渲染块边界（提前半个样本防舍入）：listener 与反射声按块更新，直达声逐样本更新，
+      // 不对齐时两者会错开至多一块，听成一声轻响
+      const block = 128 / ctx.sampleRate;
+      // 至少提前两个输出缓冲，免得写到一半就被音频线程取走
+      const lead = Math.max(0.04, ctx.baseLatency * 2 || 0);
+      const t = Math.ceil((ctx.currentTime + lead) / block) * block - 0.5 / ctx.sampleRate;
       writeListener(ctx.listener, layout.listener, instantWriter(t));
       to.apply(layout, this.acoustics, layout.listener, t, true);
       this.whenAudioReaches(t + 0.01, () => {
@@ -432,6 +444,12 @@ export class SpatialAudioEngine {
     this.graph?.monitor.set(mode, crossfeed);
   }
 
+  /** 听者背面遮挡强度 0..1 */
+  setHeadShadow(amount: number) {
+    this.headShadow = amount;
+    this.setLayout(this.pending?.layout ?? this.layout);
+  }
+
   setMasterDb(db: number) {
     this.masterDb = db;
     const g = this.graph;
@@ -476,6 +494,8 @@ export class SpatialAudioEngine {
       const d = decoded.getChannelData(c);
       for (let i = 0; i < out.length; i++) out[i] += d[i] / decoded.numberOfChannels;
     }
+    // 首尾常不在零点，起播、循环相接和收尾处会咔嗒一声
+    fadeEdges(out, mono.sampleRate, FILE_EDGE, FILE_EDGE);
     const info = { name: file.name, duration: mono.duration, channels: decoded.numberOfChannels };
     this.files.set(track, { info, buffer: mono });
     this.swapSource(track, fileEvents(mono.duration, this.duration));
@@ -516,7 +536,7 @@ export class SpatialAudioEngine {
   }
 
   private async build(generation: number): Promise<Graph> {
-    const ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: SAMPLE_RATE });
+    const ctx = new AudioContext({ latencyHint: BUFFER_SECONDS, sampleRate: SAMPLE_RATE });
     let limiter: AudioWorkletNode;
     let align: number;
     try {
@@ -572,7 +592,9 @@ export class SpatialAudioEngine {
     this.graph = graph;
     monitor.set(this.monitorMode, this.crossfeed);
     const t = ctx.currentTime;
+    prepareListener(ctx.listener);
     writeListener(ctx.listener, this.layout.listener, instantWriter(t));
+    scenes[0].headShadow = this.headShadow;
     scenes[0].apply(this.layout, this.acoustics, this.layout.listener, t, true);
     scenes[1].out.gain.value = 0;
     scenes[1].late.gain.value = 0;

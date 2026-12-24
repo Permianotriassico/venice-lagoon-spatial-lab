@@ -1,4 +1,5 @@
 import {
+  DEFAULT_HEAD_SHADOW,
   REF_DISTANCE,
   REFLECTION_PATHS,
   SPEED_OF_SOUND,
@@ -8,13 +9,14 @@ import {
   distance,
   distanceContrast,
   imageSources,
+  lateHeadShelfDb,
   lateSendGain,
   reflectionPath,
   toAudio,
 } from '../core/acoustics';
 import type { RoomAcoustics } from '../core/acoustics';
 import type { Layout, ListenerConfig, SpeakerConfig, Vec3 } from '../core/types';
-import { instantWriter, smoothWriter } from './params';
+import { blockRate, instantWriter, smoothWriter } from './params';
 import type { ParamWriter } from './params';
 
 const MAX_DELAY = 0.5;
@@ -36,6 +38,7 @@ interface SpeakerChain {
   direct: Path & { shelf: BiquadFilterNode };
   reflections: Path[];
   lateSend: GainNode;
+  lateShelf: BiquadFilterNode;
   lateDelay: DelayNode;
 }
 
@@ -70,6 +73,11 @@ export function hrtfLatency(sampleRate: number): Promise<number> {
     return at / sampleRate;
   })();
   return latency;
+}
+
+/** 新建上下文后调用一次，见 blockRate */
+export function prepareListener(l: AudioListener) {
+  blockRate(l.positionX, l.positionY, l.positionZ, l.forwardX, l.forwardY, l.forwardZ, l.upX, l.upY, l.upZ);
 }
 
 /** 设置监听者位姿；旧版 Firefox 没有 AudioParam 形式的 listener */
@@ -112,6 +120,8 @@ export class SpatialScene {
   readonly out: GainNode;
   readonly late: GainNode;
   readonly speakers: SpeakerChain[];
+  /** 听者背面遮挡强度 0..1，下次 apply 时生效 */
+  headShadow = DEFAULT_HEAD_SHADOW;
 
   constructor(
     private readonly ctx: BaseAudioContext,
@@ -134,7 +144,8 @@ export class SpatialScene {
     return g;
   }
 
-  private buildPath(input: AudioNode, model: PanningModelType): Path {
+  /** 直达声保留逐样本精度：近处急拖时增益变化大，按块更新会有颗粒声；只有 8 路，代价很小 */
+  private buildPath(input: AudioNode, model: PanningModelType, direct = false): Path {
     const delay = this.ctx.createDelay(MAX_DELAY);
     const tone = this.ctx.createBiquadFilter();
     tone.type = 'lowpass';
@@ -142,6 +153,10 @@ export class SpatialScene {
     tone.Q.value = -3.01;
     const gain = this.ctx.createGain();
     const panner = makePanner(this.ctx, model);
+    if (!direct) {
+      const { positionX, positionY, positionZ, orientationX, orientationY, orientationZ } = panner;
+      blockRate(positionX, positionY, positionZ, orientationX, orientationY, orientationZ);
+    }
     input.connect(delay).connect(tone).connect(gain).connect(panner).connect(this.out);
     return { delay, tone, gain, panner, align: model === 'HRTF' ? 0 : this.hrtfDelay };
   }
@@ -154,16 +169,19 @@ export class SpatialScene {
     shelf.type = 'highshelf';
     shelf.frequency.value = 1800;
     input.connect(shelf);
-    const direct = { ...this.buildPath(shelf, 'HRTF'), shelf };
+    const direct = { ...this.buildPath(shelf, 'HRTF', true), shelf };
 
     const reflections = REFLECTION_PATHS.map((p) =>
       this.buildPath(input, p.length === 1 ? 'HRTF' : 'equalpower'),
     );
 
     const lateSend = ctx.createGain();
+    const lateShelf = ctx.createBiquadFilter();
+    lateShelf.type = 'highshelf';
+    lateShelf.frequency.value = 1800;
     const lateDelay = ctx.createDelay(MAX_DELAY);
-    input.connect(lateSend).connect(lateDelay).connect(this.late);
-    return { input, direct, reflections, lateSend, lateDelay };
+    input.connect(lateSend).connect(lateShelf).connect(lateDelay).connect(this.late);
+    return { input, direct, reflections, lateSend, lateShelf, lateDelay };
   }
 
   /**
@@ -202,24 +220,25 @@ export class SpatialScene {
       panner.coneOuterGain = s.coneOuterGain;
     };
 
-    const dp = directPath(s, l);
+    const dp = directPath(s, l, this.headShadow);
     place(ch.direct, s, directionFromYaw(s.yaw));
     wd(ch.direct.delay.delayTime, dp.delay);
     w(ch.direct.tone.frequency, dp.cutoff);
     w(ch.direct.shelf.gain, dp.shelfDb);
-    w(ch.direct.gain.gain, 1 / REF_DISTANCE);
+    w(ch.direct.gain.gain, dp.headGain / REF_DISTANCE);
 
     imageSources(s, s.yaw, layout.room).forEach((img, i) => {
       const path = ch.reflections[i];
-      const rp = reflectionPath(img, s, l, ac);
+      const rp = reflectionPath(img, s, l, ac, this.headShadow);
       place(path, img.pos, img.dir);
       wd(path.delay.delayTime, rp.delay + path.align);
       w(path.tone.frequency, rp.cutoff);
-      w(path.gain.gain, ac.reflectionGain ** img.path.length / REF_DISTANCE);
+      w(path.gain.gain, (ac.reflectionGain ** img.path.length * rp.headGain) / REF_DISTANCE);
     });
 
     w(ch.input.gain, dbToGain(s.gainDb) * distanceContrast(dp.distance));
-    w(ch.lateSend.gain, lateSendGain(s));
+    w(ch.lateSend.gain, lateSendGain(s) * dp.headGain);
+    w(ch.lateShelf.gain, lateHeadShelfDb(dp.shade));
     wd(ch.lateDelay.delayTime, distance(s, l) / SPEED_OF_SOUND + this.hrtfDelay);
   }
 
@@ -228,6 +247,7 @@ export class SpatialScene {
     for (const s of this.speakers) {
       s.input.disconnect();
       s.lateSend.disconnect();
+      s.lateShelf.disconnect();
       s.lateDelay.disconnect();
       s.direct.shelf.disconnect();
       for (const p of [s.direct, ...s.reflections]) {

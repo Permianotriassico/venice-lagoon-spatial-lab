@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   REFLECTION_PATHS, ROOM_PRESETS, airCutoff, coneGain, directPath, directionFromYaw, directivityQ, distanceContrast, distanceGain,
-  imageSources, lateSendGain, offAxisAngle, offAxisShelfDb, reflectionPath, roomAcoustics, toAudio, yawDelta, yawTowards,
+  imageSources, lateSendGain, offAxisAngle, offAxisShelfDb, rearShade, reflectionPath, roomAcoustics, toAudio, yawDelta, yawTowards,
 } from '../src/core/acoustics';
 import { DEFAULT_CONE, DEFAULT_ROOM } from '../src/core/layouts';
 import { generateIr, irRequest, measureRt60 } from '../src/audio/ir';
@@ -52,6 +52,29 @@ describe('直达声', () => {
       expect(g).toBeLessThanOrEqual(prev);
       prev = g;
     }
+  });
+  it('听者背面遮挡：正面不变，转向背对时单调变轻变闷，强度 0 时关闭', () => {
+    const at = (yaw: number, amount: number) => directPath(speaker({}), { ...listener, yaw }, amount);
+    const front = at(0, 1);
+    expect(front.headGain).toBe(1);
+    expect(front.shelfDb).toBeCloseTo(at(0, 0).shelfDb);
+    let prev = front;
+    for (let yaw = 10; yaw <= 180; yaw += 10) {
+      const p = at(yaw, 1);
+      expect(p.gain).toBeLessThanOrEqual(prev.gain);
+      expect(p.shelfDb).toBeLessThanOrEqual(prev.shelfDb);
+      expect(at(-yaw, 1).gain).toBeCloseTo(p.gain);
+      prev = p;
+    }
+    expect(20 * Math.log10(prev.gain / front.gain)).toBeCloseTo(-9);
+    expect(at(180, 0).gain).toBeCloseTo(at(0, 0).gain);
+  });
+  it('背后音箱经前墙的反射来自正面，不受遮挡', () => {
+    const l = { ...listener, yaw: 0 };
+    const s = speaker({ y: 7 });
+    const img = imageSources(s, s.yaw, DEFAULT_ROOM);
+    expect(rearShade(s, l)).toBeCloseTo(1);
+    expect(rearShade(img[2].pos, l)).toBe(0);
   });
   it('音箱背对听者：离轴 180°，电平与高频都明显下降', () => {
     const front = directPath(speaker({ yaw: 180 }), listener);

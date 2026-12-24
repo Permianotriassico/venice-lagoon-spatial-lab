@@ -14,6 +14,15 @@ export const instantWriter =
     p.setValueAtTime(v, time);
   };
 
+/**
+ * 每 128 个样本更新一次即可的参数。声像器或 listener 的位置参数只要有逐样本自动化，
+ * 浏览器就会为每个声像器逐样本重算角度、距离和指向锥，拖动时音频线程超时，输出断音成爆音。
+ * 用于 listener 和 80 路反射声：平滑由 smoothWriter 负责，实测不增加拉链噪声。
+ */
+export function blockRate(...params: (AudioParam | undefined)[]) {
+  for (const p of params) if (p) p.automationRate = 'k-rate';
+}
+
 /** 取消 t 之后的自动化，并停在 t 时刻的瞬时值（可能正处在曲线中途），供后续平滑接续 */
 export function holdParam(p: AudioParam, t: number) {
   if (typeof p.cancelAndHoldAtTime === 'function') {

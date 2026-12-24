@@ -4,7 +4,7 @@ import { SpatialScene, hrtfLatency, writeListener } from '../audio/SpatialScene'
 import { generateIr, irRequest, measureRt60 } from '../audio/ir';
 import { LateReverb } from '../audio/outputStage';
 import { instantWriter } from '../audio/params';
-import { distanceContrast, roomAcoustics, toAudio } from '../core/acoustics';
+import { DEFAULT_HEAD_SHADOW, distanceContrast, roomAcoustics, toAudio, yawTowards } from '../core/acoustics';
 import { Lab } from '../core/lab';
 import { DEFAULT_CONE, DEFAULT_ROOM, buildPreset, exportLayout, importLayout } from '../core/layouts';
 import type { Layout, RoomPresetId, SpeakerConfig } from '../core/types';
@@ -37,6 +37,7 @@ interface Take { l: Float32Array; r: Float32Array }
 async function render(o: {
   speaker: Partial<SpeakerConfig>;
   yaw?: number;
+  headShadow?: number;
   room?: Partial<Layout['room']>;
   signal?: 'impulse' | 'noise' | 'antiphase';
   parts?: 'all' | 'direct' | 'early' | 'late';
@@ -50,6 +51,7 @@ async function render(o: {
   const layout: Layout = { room, listener, speakers: [speaker] };
   const ac = roomAcoustics(room);
   const scene = new SpatialScene(ctx, 1, await hrtfLatency(SR));
+  if (o.headShadow !== undefined) scene.headShadow = o.headShadow;
   writeListener(ctx.listener, listener, instantWriter(0));
   scene.apply(layout, ac, listener, 0, true);
   const parts = o.parts ?? 'all';
@@ -112,6 +114,19 @@ async function offline() {
   });
   report('HRTF', '前后等距声源的频谱不同（耳廓线索，纯声像做不到）', Math.max(...spectral) > 1.5,
     `最大频谱差 ${round(Math.max(...spectral))} dB`);
+
+  // 同一只音箱（2.5 m）不动，只转听者；含反射与混响
+  const ears = async (yaw: number, headShadow?: number) => {
+    const t = await render({ speaker: {}, yaw, headShadow, signal: N, seconds: 1.5 });
+    return { all: level(t), hf: highs(t) };
+  };
+  const e0 = await ears(0);
+  const e90 = await ears(90);
+  const e180 = await ears(180);
+  const p0 = await ears(0, 0);
+  const p180 = await ears(180, 0);
+  report('人耳', '听者背对音箱：含混响的总声音比正对时更轻、更闷，侧面居中', e0.all - e180.all > 4 && e0.hf - e180.hf > e0.all - e180.all + 1 && e90.all > e180.all + 2 && Math.abs(e0.all - p0.all) < 1.5,
+    `正对 → 背对：全频 −${round(e0.all - e180.all)} dB，4 kHz 以上 −${round(e0.hf - e180.hf)} dB；侧面比背对响 ${round(e90.all - e180.all)} dB；关闭遮挡时只差 ${round(p0.all - p180.all)} / ${round(p0.hf - p180.hf)} dB`);
 
   const near = await render({ speaker: { x: 5, y: 3 }, signal: N, parts: 'direct' });
   const far = await render({ speaker: { x: 5, y: 0.2 }, signal: N, parts: 'direct' });
@@ -269,7 +284,7 @@ async function live() {
     engine.seek(first - 0.05);
     const c = await capture(220, async () => {
       await engine.play();
-      await wait(84 + k * 2);
+      await wait(74 + k * 2);
       engine.pause();
     });
     const lead = first - engine.position;
@@ -277,14 +292,14 @@ async function live() {
       const p = Math.max(peak(c.l), peak(c.r));
       if (lead > batch) {
         leak = Math.max(leak, p);
-        if (lead < 0.02) near++;
+        if (lead < batch + 0.01) near++;
       } else faded = Math.max(faded, p);
     } else await wait(2000);
   }
   lab.toggle('solo', 5);
   await engine.play();
   report('防爆音', '音符即将起音时暂停，不漏出声音', near > 0 && leak < 1e-5 && faded < Math.max(peak(natural.l), peak(natural.r)),
-    `起音前 ${round(batch * 1000)}~20 ms 停止 ${near} 次，最大泄漏 ${leak === 0 ? '完全静音' : `${round(db(leak))} dBFS`}；更近时最大 ${faded === 0 ? '完全静音' : `${round(db(faded))} dBFS`}（自然起音 ${round(db(Math.max(peak(natural.l), peak(natural.r))))}）`);
+    `起音前 ${round(batch * 1000)}~${round(batch * 1000 + 10)} ms 停止 ${near} 次，最大泄漏 ${leak === 0 ? '完全静音' : `${round(db(leak))} dBFS`}；更近时最大 ${faded === 0 ? '完全静音' : `${round(db(faded))} dBFS`}（自然起音 ${round(db(Math.max(peak(natural.l), peak(natural.r))))}）`);
 
   // ---- 循环边界
   engine.seek(596);
@@ -297,6 +312,27 @@ async function live() {
   report('循环', '跨越 10:00 → 00:00：位置正确回绕、无静音断点',
     pos > 3 && pos < 6 && Math.min(...frames) > -65,
     `位置 ${round(pos, 2)} s；100 ms 电平范围 ${round(Math.min(...frames))} ~ ${round(Math.max(...frames))} dB；9 kHz 以上最大瞬态 ${round(db(maxShort(hf, SR)))} dB`);
+
+  // ---- 声卡断音：录音在音频图内部，录不到输出端断音，只能看浏览器的计数
+  const stats = (ctx as unknown as { playbackStats?: { underrunEvents: number; underrunDuration: number } }).playbackStats;
+  lab.recallSnapshot('A');
+  engine.seek(430);
+  await engine.play();
+  await wait(1000);
+  const before = { n: stats?.underrunEvents ?? 0, s: stats?.underrunDuration ?? 0 };
+  for (let k = 0; k < 500; k++) {
+    const a = (k / 140) * Math.PI * 4;
+    lab.setSpeaker(4, { x: 5 + 2 * Math.sin(a), y: 3 + Math.cos(a) }, true);
+    lab.place(0, { yaw: (k * 5) % 360 }, true);
+    if (k % 60 === 59) lab.recallSnapshot((['A', 'B', 'C', 'D'] as const)[((k + 1) / 60) % 4]);
+    await wait(16);
+  }
+  await wait(300);
+  const cuts = (stats?.underrunEvents ?? 0) - before.n;
+  report('防爆音', '满编制播放时连续拖动、转头、切快照约 8 秒，声卡断音', !stats || cuts === 0,
+    stats ? `${cuts} 次，共 ${round(((stats.underrunDuration ?? 0) - before.s) * 1000)} ms` : '此浏览器不提供断音计数，未测');
+  lab.recallSnapshot('A');
+  await wait(300);
 
   // ---- 8 只音箱各放一个频率，经真实上传入口
   const freqs = [220, 330, 440, 550, 660, 880, 1100, 1320];
@@ -346,6 +382,16 @@ async function live() {
       await wait(260);
     }
   });
+  const shadowRide = await capture(1800, async () => {
+    const { listener, speakers } = lab.state.layout;
+    lab.place(0, { yaw: yawTowards(listener, speakers[2]) + 180 });
+    await wait(300);
+    for (let k = 0; k < 10; k++) {
+      lab.setHeadShadow(k % 2 ? 0 : 1);
+      await wait(140);
+    }
+  });
+  lab.setHeadShadow(DEFAULT_HEAD_SHADOW);
   const cones = await capture(1800, async () => {
     for (let k = 0; k < 8; k++) {
       lab.setSpeaker(3, { coneInnerAngle: k % 2 ? 40 : 200, coneOuterAngle: 220, coneOuterGain: k % 2 ? 0.05 : 0.9 });
@@ -356,6 +402,7 @@ async function live() {
   const click = Float32Array.from({ length: 8820 }, (_, i) => Math.SQRT2 * rms(base.l) * Math.sin(i * 2 * Math.PI * 440 / SR + 0.9) * (i < 4410 ? 1 : 0.3));
   const clickHf = db(maxShort(highpass(click, SR, 6000), SR));
   report('防爆音', '快速拖拽 + 旋转音箱 + 转头', hfOf(drag) < clickHf - 12, `6 kHz 以上最大瞬态 ${round(hfOf(drag))} dB；静止时 ${round(hfOf(base))} dB，信号 ${round(sig)} dB，硬切换对照 ${round(clickHf)} dB`);
+  report('防爆音', '背对音箱时遮挡强度在 0 与 100% 间来回跳', hfOf(shadowRide) < clickHf - 12, `${round(hfOf(shadowRide))} dB`);
   report('防爆音', '音量在 −18 与 +6 dB 间来回跳', hfOf(gainRide) < clickHf - 12, `${round(hfOf(gainRide))} dB`);
   report('防爆音', 'A/B/C/D 快照连续切换 12 次', hfOf(snaps) < clickHf - 12, `${round(hfOf(snaps))} dB`);
   report('防爆音', '指向性锥角突变', hfOf(cones) < clickHf - 12, `${round(hfOf(cones))} dB`);
