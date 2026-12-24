@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>声学实测 · Venice Lagoon Spatial Lab</title>
+    <style>
+      body { margin: 0; padding: 24px; background: #0c1413; color: #dfe8e5; font: 14px/1.6 'Microsoft YaHei UI', sans-serif; }
+      button { padding: 8px 16px; background: #e0a84a; color: #17120a; border: 0; border-radius: 5px; font: inherit; font-weight: 600; }
+      table { margin-top: 16px; border-collapse: collapse; }
+      td, th { padding: 5px 14px 5px 0; text-align: left; vertical-align: top; border-bottom: 1px solid #243432; }
+      .bad { color: #ef6a55; } .good { color: #4fc0b0; }
+    </style>
+  </head>
+  <body>
+    <h1>声学实测</h1>
+    <p>用真实浏览器渲染链路测量定位、距离、指向性、墙面反射、混响、独奏隔离、防爆音与循环边界。运行约 1 分钟，期间会发声。</p>
+    <button id="run">开始实测</button>
+    <table id="out"></table>
+    <script type="module" src="/src/verify/main.ts"></script>
+  </body>
+</html>
